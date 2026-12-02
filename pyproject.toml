@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "relatemv"
+version = "0.1.0"
+description = "Dataset planning and rendering tools for relation-persistent multi-view generation."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Research-only prototype" }
+authors = [{ name = "RelateMV contributors" }]
+dependencies = []
+
+[project.scripts]
+relatemv = "relatemv.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
