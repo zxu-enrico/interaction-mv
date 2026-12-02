@@ -70,6 +70,9 @@ visible CUDA device count. `--checkpoint` loads adapter weights for a new run.
 
 ## SDSC Expanse
 
+The [Expanse deployment scripts](deploy/expanse/README.md) are included in this
+checkout.
+
 Use a job on a compute node for training. Put the data and run directory in the
 project storage and add `#SBATCH --constraint=lustre` when the job uses that
 filesystem. See the [Expanse user guide](https://www.sdsc.edu/systems/expanse/user_guide.html#storage).
