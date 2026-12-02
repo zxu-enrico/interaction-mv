@@ -1,11 +1,10 @@
-"""Pack instance grids and sample independently encoded interaction crops."""
+"""Select native cells from full-canvas instance and interaction features."""
 from __future__ import annotations
 import math
 import torch
 from torch import Tensor
 import torch.nn.functional as F
 from .attention import LayerCondition
-from .source import CORE_GRID
 
 
 def _grid(features: Tensor):
@@ -39,22 +38,19 @@ def masked_reference_bank(features: Tensor, masks: Tensor):
     return _pack(features, coverage > .01)
 
 
-def crop_reference_bank(features: Tensor, cores: Tensor, boxes: Tensor):
-    """Sample the annotated core of each crop; report positions in the original image."""
-    side = _grid(features)
-    if cores.shape != boxes.shape or boxes.shape != (features.shape[0], 4):
-        raise ValueError('Expected one core and source box per independently encoded crop')
-    centers = (torch.arange(CORE_GRID, device=features.device, dtype=torch.float32)+.5)/CORE_GRID
-    y, x = torch.meshgrid(centers, centers, indexing='ij')
-    unit = torch.stack((x,y), dim=-1)
-    cores, boxes = cores.to(unit), boxes.to(unit)
-    grid = cores[:,None,None,:2] + unit*(cores[:,None,None,2:]-cores[:,None,None,:2])
-    xy = boxes[:,None,None,:2] + unit*(boxes[:,None,None,2:]-boxes[:,None,None,:2])
-    source = features.transpose(1,2).reshape(features.shape[0], -1, side, side)
-    sampled = F.grid_sample(source.float(), grid*2-1, mode='bilinear', padding_mode='border',
-                            align_corners=False).to(features.dtype)
-    positions = torch.cat((xy, boxes[:,None,None,:].expand(-1,CORE_GRID,CORE_GRID,-1)), dim=-1)
-    return sampled.flatten(2).transpose(1,2), positions.flatten(1,2)
+def region_indices_by_grid(masks: Tensor, cache: dict[str, Tensor]):
+    """Row-major indices of every cell touched by each region, shared by layers of equal size."""
+    if masks.ndim != 4 or masks.shape[1] != 1:
+        raise ValueError('Expected one full-canvas mask per region')
+    by_length = {}
+    for features in cache.values():
+        length = features.shape[1]
+        if length in by_length:
+            continue
+        side = _grid(features)
+        coverage = F.adaptive_max_pool2d(masks.float(), (side, side)).flatten(1)
+        by_length[length] = [row.nonzero(as_tuple=True)[0].to(features.device) for row in coverage]
+    return by_length
 
 
 def make_layer_conditions(global_cache: dict, instance_cache: dict, masks: Tensor,
@@ -71,10 +67,10 @@ def make_layer_conditions(global_cache: dict, instance_cache: dict, masks: Tenso
         if refs.shape[0] != 2*b or global_features.shape[0] != b or refs.shape[1:] != global_features.shape[1:]:
             raise ValueError('Expected one matching source feature bank per instance')
         bank, mask, _ = masked_reference_bank(refs, source_masks)
-        visual, visual_mask, positions = region_banks[name]
+        visual, visual_mask, indices = region_banks[name]
         conditions[name] = LayerCondition(
             instances=bank.reshape(2, b, *bank.shape[1:]).transpose(0, 1),
             instance_mask=mask.reshape(2, b, *mask.shape[1:]).transpose(0, 1),
-            visual=visual, visual_mask=visual_mask, visual_positions=positions,
+            visual=visual, visual_mask=visual_mask, visual_indices=indices, grid_side=_grid(global_features),
             num_views=num_views, cfg=cfg, enabled=enabled)
     return conditions

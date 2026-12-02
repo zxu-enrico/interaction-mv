@@ -1,4 +1,4 @@
-"""Reference-image captions, GPT region bindings and native-resolution crops."""
+"""Reference-image captions, GPT region bindings and full-canvas masks."""
 from __future__ import annotations
 
 from collections import Counter
@@ -6,7 +6,6 @@ import gzip
 import hashlib
 import io
 import json
-import math
 from pathlib import Path
 
 import numpy as np
@@ -15,9 +14,6 @@ import torch
 
 
 CATALOG = Path('_records/interaction_conditioning/source_prompts.jsonl.gz')
-CROP_CONTEXT = 2.0
-CORE_GRID = 4
-MAX_CROP_SIZE = 384
 
 
 def visible_regions(entry):
@@ -114,26 +110,18 @@ def rgb_tensor(image, size):
     return torch.from_numpy(np.asarray(resized, dtype=np.float32).copy()).permute(2, 0, 1) / 255
 
 
-def region_crops(image, boxes, size):
-    """Encode a square context window. Each core stays in its own crop coordinate frame."""
-    width, height = image.size
-    crops, cores = [], []
-    for x0, y0, x1, y1 in boxes.tolist():
-        if not (0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1):
-            raise ValueError('Invalid normalized source ROI')
-        x0, x1, y0, y1 = x0*width, x1*width, y0*height, y1*height
-        side = min(max(width, height), max(1, math.ceil(CROP_CONTEXT * max(x1-x0, y1-y0))))
-        def start(center, extent):
-            return (extent-side)//2 if side > extent else max(0, min(round(center-side/2), extent-side))
-        left, top = start((x0+x1)/2, width), start((y0+y1)/2, height)
-        # RGB outside a non-square source is white, as in the full reference.
-        window = Image.new('RGB', (side, side), 'white')
-        ix, iy = max(0, left), max(0, top)
-        window.paste(image.crop((ix, iy, min(width, left+side), min(height, top+side))), (ix-left, iy-top))
-        crops.append(rgb_tensor(window, size))
-        cores.append([(x0-left)/side, (y0-top)/side, (x1-left)/side, (y1-top)/side])
-    return (torch.stack(crops) if crops else torch.empty(0, 3, size, size),
-            torch.tensor(cores, dtype=torch.float32).reshape(-1, 4))
+def region_masks_from_boxes(boxes, height, width):
+    """Rasterize half-open GPT boxes (0..1000) on the resized reference canvas."""
+    if boxes.ndim != 2 or boxes.shape[1] != 4:
+        raise ValueError('Expected one xyxy box per interaction region')
+    if not ((boxes >= 0).all() and (boxes <= 1000).all() and (boxes[:, :2] < boxes[:, 2:]).all()):
+        raise ValueError('Invalid interaction box on the source canvas')
+    left, top, right, bottom = boxes.unbind(-1)
+    x = torch.arange(width, device=boxes.device) * 1000
+    y = torch.arange(height, device=boxes.device) * 1000
+    columns = (x + 1000 > left[:, None] * width) & (x < right[:, None] * width)
+    rows = (y + 1000 > top[:, None] * height) & (y < bottom[:, None] * height)
+    return (rows[:, :, None] & columns[:, None, :]).unsqueeze(1)
 
 
 def read_conditioned_source(image_path, entry, mask_paths, resolution, *, mask_record=None, mask_hashes=None):
@@ -174,9 +162,9 @@ def read_conditioned_source(image_path, entry, mask_paths, resolution, *, mask_r
     if not masks.flatten(1).any(1).all():
         raise ValueError('Empty visible instance mask')
     regions = visible_regions(entry)
-    boxes = torch.tensor([r['bbox'] for r in regions], dtype=torch.float32).reshape(-1, 4)/1000
-    crops, cores = region_crops(image, boxes, min(resolution, MAX_CROP_SIZE))
+    boxes = torch.tensor([r['bbox'] for r in regions], dtype=torch.float64).reshape(-1, 4)
+    region_masks = region_masks_from_boxes(boxes, *reference.shape[-2:])
     return dict(reference=reference, instances=reference[None]*masks + .5*(1-masks), masks=masks,
-                boxes=boxes, box_mask=torch.ones(len(boxes), dtype=torch.bool), region_crops=crops,
-                region_cores=cores, prompt=entry['original_caption'], instance_prompts=entry['instance_prompts'],
+                boxes=(boxes/1000).float(), box_mask=torch.ones(len(boxes), dtype=torch.bool),
+                region_masks=region_masks, prompt=entry['original_caption'], instance_prompts=entry['instance_prompts'],
                 region_prompts=[r['description'] for r in regions], source_sha256=entry['source_sha256'])

@@ -2,7 +2,14 @@
 
 RelateMV extends the SDXL image-to-multiview MV-Adapter with instance reference
 attention and interaction reference attention. `setup/train.py` is the training
-entry point. The Python sources match the 12-epoch run launched on hust2.
+entry point. Each interaction region is encoded on the full reference canvas with
+gray pixels outside its box and its own SDXL prompt. The interaction branch
+concatenates all covered native cells, retaining each region's features at overlaps.
+Spiral RoPE rotates target queries and source keys using their original 2D grid
+positions before one attention read over all regions. [Spiral RoPE](https://github.com/huajianduzhuo-code/Spiral_RoPE/tree/main/rope_dit)
+
+Start this architecture in a new run directory. Its checkpoint format is
+`relatemv-iara-interaction-spiral-v3`.
 
 ## Environment and inputs
 

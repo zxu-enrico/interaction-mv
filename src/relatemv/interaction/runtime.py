@@ -7,7 +7,7 @@ import sys
 import torch
 from diffusers import AutoencoderKL, DDPMScheduler
 
-from .conditioning import crop_reference_bank, make_layer_conditions
+from .conditioning import make_layer_conditions, region_indices_by_grid
 from .integration import install_adapter
 from .source import visible_regions
 
@@ -110,6 +110,34 @@ class InteractionRuntime:
             raise RuntimeError('Official reference cache is missing installed adapter layers')
         return {key:cache[key].detach() for key in wanted}
 
+    def _region_banks(self, reference, masks, text, whole):
+        """Encode each full gray-masked canvas with its own prompt, then concatenate its cells."""
+        if masks.shape != (len(masks), 1, *reference.shape[-2:]) or masks.dtype != torch.bool:
+            raise ValueError('Region masks must match the reference canvas')
+        indices = region_indices_by_grid(masks, whole) if len(masks) else {}
+        parts = {name: [] for name in whole}
+        for number, mask in enumerate(masks):
+            image = torch.where(mask, reference, 0.5)
+            local = self._reference_features(image[None], text, 3 + number)
+            if local.keys() != whole.keys():
+                raise ValueError('Interaction reference pass returned different layers from the full reference')
+            for name, features in local.items():
+                if features.shape != whole[name].shape:
+                    raise ValueError('Interaction and full reference grids must agree at each layer')
+                selected = indices[features.shape[1]][number]
+                parts[name].append(features.index_select(1, selected))
+            del local, features
+        banks = {}
+        for name, features in whole.items():
+            if parts[name]:
+                tokens = torch.cat(parts[name], dim=1)
+                source_indices = torch.cat(indices[features.shape[1]])[None]
+            else:
+                tokens = features[:, :0]
+                source_indices = torch.empty((1, 0), dtype=torch.long, device=features.device)
+            banks[name] = (tokens, torch.ones_like(source_indices, dtype=torch.bool), source_indices)
+        return banks
+
     def prepare(self,sample,text,*,cfg=False,condition_enabled=True,encode_targets=True):
         """Batch size one scene; targets are joint V-view batches, never independent denoisers."""
         self.unet.eval()
@@ -117,29 +145,14 @@ class InteractionRuntime:
             prompts=[sample['prompt'], *sample['instance_prompts'], *sample['region_prompts']]
             if text['source_sha256'] != sample['source_sha256'] or text['strings'] != prompts:
                 raise ValueError('Text cache and reference image/region captions differ')
-            crops, cores, boxes = sample['region_crops'], sample['region_cores'], sample['boxes']
-            if len(crops)!=len(prompts)-3 or cores.shape!=boxes.shape or boxes.shape!=(len(crops),4):
-                raise ValueError('Expected one crop, core, source box and prompt per region')
+            masks = sample['region_masks']
+            if len(masks) != len(sample['region_prompts']):
+                raise ValueError('Expected one prompt per interaction mask')
             source=torch.cat([sample['reference'][None],sample['instances']],0)
             cache=self._reference_features(source,text,0)
             whole={k:v[:1] for k,v in cache.items()}
             instances={k:v[1:] for k,v in cache.items()}
-            crop_tokens={k:[] for k in whole}
-            crop_positions={k:[] for k in whole}
-            if condition_enabled:
-                for index, crop in enumerate(crops):
-                    local=self._reference_features(crop[None],text,index+3)
-                    for k, features in local.items():
-                        tokens, positions=crop_reference_bank(features,cores[index:index+1],boxes[index:index+1])
-                        crop_tokens[k].append(tokens)
-                        crop_positions[k].append(positions)
-                    del local, features
-            region_banks={}
-            for k, features in whole.items():
-                tokens=torch.cat(crop_tokens[k],1) if crop_tokens[k] else features[:,:0]
-                positions=(torch.cat(crop_positions[k],1) if crop_positions[k]
-                           else features.new_empty((1,0,6),dtype=torch.float32))
-                region_banks[k]=(tokens,torch.ones(tokens.shape[:2],device=tokens.device,dtype=torch.bool),positions)
+            region_banks = self._region_banks(sample['reference'], masks if condition_enabled else masks[:0], text, whole)
             cond=make_layer_conditions(whole,instances,sample['masks'][None].to(self.device),
                 region_banks,self.num_views,cfg=cfg,enabled=torch.tensor([condition_enabled],device=self.device))
             references={k:v.repeat_interleave(self.num_views,0) for k,v in whole.items()}

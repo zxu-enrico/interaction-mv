@@ -7,6 +7,7 @@ import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
+from .spiral_rope import rotate_interaction_qk
 
 
 @dataclass
@@ -14,12 +15,13 @@ class LayerCondition:
     """Only source-view visual evidence; padding is excluded from both readers."""
     instances: Tensor             # B,2,S,C, independently encoded visible instances
     instance_mask: Tensor         # B,2,S
-    visual: Tensor                # B,R,C, concatenated independently encoded source crops
+    visual: Tensor                # B,R,C, concatenated independently prompted source regions
     visual_mask: Tensor           # B,R
+    visual_indices: Tensor        # B,R, original row-major cell per region token
+    grid_side: int                # native source and target feature grids at this layer
     num_views: int
     cfg: bool = False
     enabled: Tensor | None = None
-    visual_positions: Tensor | None = None  # B,R,6, original-image x,y and box corners
 
     def expanded(self, target_batch: int) -> tuple[dict[str, Tensor], Tensor]:
         batch = self.instances.shape[0]
@@ -35,12 +37,9 @@ class LayerCondition:
         if self.num_views < 1 or target_batch != expected:
             raise ValueError(f'Condition/view/CFG batch mismatch: {target_batch} != {expected}')
         values = {}
-        names = ['instances', 'instance_mask', 'visual', 'visual_mask']
-        if self.visual_positions is not None:
-            if self.visual_positions.shape != (*self.visual_mask.shape, 6):
-                raise ValueError('Source position shape mismatch')
-            names.append('visual_positions')
-        for name in names:
+        if self.visual_indices.shape != self.visual_mask.shape or self.visual_indices.dtype != torch.long:
+            raise ValueError('Each interaction token needs its original source cell index')
+        for name in ('instances', 'instance_mask', 'visual', 'visual_mask', 'visual_indices'):
             value = getattr(self, name).repeat_interleave(self.num_views, dim=0)
             values[name] = torch.cat([torch.zeros_like(value), value], dim=0) if self.cfg else value
         enabled = (torch.ones(batch, device=self.instances.device, dtype=torch.bool)
@@ -112,10 +111,12 @@ class ReferenceReader(nn.Module):
             if source == 'to_out_ref': module = module[0]
             setattr(self, ours, copy.deepcopy(module).float().requires_grad_(True))
 
-    def forward(self, query: Tensor, reference: Tensor, valid: Tensor) -> Tensor:
+    def forward(self, query: Tensor, reference: Tensor, valid: Tensor, *, source_indices=None, grid_side=None) -> Tensor:
         reference = reference.masked_fill(~valid[..., None], 0)
-        attended = masked_attention(self.heads_of(self.to_q(query)),
-            self.heads_of(self.to_k(reference)), self.heads_of(self.to_v(reference)), valid)
+        q, k = self.heads_of(self.to_q(query)), self.heads_of(self.to_k(reference))
+        if source_indices is not None and reference.shape[1]:
+            q, k = rotate_interaction_qk(q, k, source_indices.masked_fill(~valid, 0), grid_side)
+        attended = masked_attention(q, k, self.heads_of(self.to_v(reference)), valid)
         output = self.to_out(attended.transpose(1, 2).flatten(2))
         # Copied output bias must not inject evidence into CFG or empty source banks.
         return output * valid.any(-1)[:, None, None].to(output.dtype)
@@ -135,8 +136,6 @@ class InteractionLayer(nn.Module):
             raise ValueError('match_chunk_size must be positive')
         self.instance_reader = ReferenceReader(dim, inner_dim, heads)
         self.interaction_reader = ReferenceReader(dim, inner_dim, heads)
-        self.source_position = nn.Linear(6, dim, bias=False)
-        nn.init.zeros_(self.source_position.weight)
         self.match_q = nn.Linear(dim, inner_dim, bias=False)
         self.match_k = nn.Linear(dim, inner_dim, bias=False)
         self.match_chunk_size = match_chunk_size
@@ -176,10 +175,7 @@ class InteractionLayer(nn.Module):
         if use_interaction:
             valid = c['visual_mask'].bool() & enabled[:, None]
             # Never query the already instance-updated output: this is a parallel branch.
-            visual = c['visual']
-            if 'visual_positions' in c:
-                positions = c['visual_positions'].to(self.source_position.weight.dtype)
-                visual = visual + self.source_position(positions).to(visual.dtype)
-            interaction = self.interaction_reader(query, visual, valid)
+            interaction = self.interaction_reader(query, c['visual'], valid,
+                source_indices=c['visual_indices'], grid_side=condition.grid_side)
             output = output + self.interaction_gate.tanh() * interaction
         return output.to(base.dtype)

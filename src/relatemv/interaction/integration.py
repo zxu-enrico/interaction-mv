@@ -7,10 +7,10 @@ import torch
 from diffusers.models.attention import BasicTransformerBlock, _chunked_feed_forward
 
 from .attention import InteractionLayer
-from .source import CORE_GRID, CROP_CONTEXT, MAX_CROP_SIZE
+from .spiral_rope import DIRECTIONS, FREQUENCY_SCALE, THETA
 from .checkpointing import validate_camera_frame
 
-FORMAT = 'relatemv-iara-interaction-ref-crops-v2'
+FORMAT = 'relatemv-iara-interaction-spiral-v3'
 
 
 def _forward(self, hidden_states, attention_mask=None, encoder_hidden_states=None,
@@ -80,8 +80,9 @@ def install_adapter(unet, *, match_chunk_size=128):
         block._relate_original_forward = block.forward
         block.forward = types.MethodType(_forward,block)
     unet._relate_config = dict(architecture=FORMAT,match_chunk_size=match_chunk_size,
-        reference_initialization='copy-loaded-mvadapter-ref',roi_tokens='prompted-crop-core',
-        roi_core_grid=CORE_GRID, roi_context=CROP_CONTEXT, roi_max_resolution=MAX_CROP_SIZE,
+        reference_initialization='copy-loaded-mvadapter-ref', roi_tokens='all-touched-native-cells-per-region',
+        region_image='full-canvas-gray-0.5', interaction_position='spiral-rope-qk-native-grid',
+        spiral_directions=DIRECTIONS, spiral_theta=THETA, spiral_frequency_scale=FREQUENCY_SCALE,
         scene_caption='original-asset', local_captions='gpt-6-sol-high',
         instance_ids=False,interaction_spatial_gate=False)
     return {name:block._relate_cache_key for name,block in blocks}
@@ -105,7 +106,8 @@ def save_adapter(unet, path, metadata=None):
 def load_adapter(unet, path, *, camera_frame=None):
     value = torch.load(path,map_location='cpu',weights_only=True)
     if value.get('format') != FORMAT or value['config'] != unet._relate_config:
-        raise ValueError('Adapter format/config mismatch')
+        raise ValueError(f"Adapter format/config mismatch: checkpoint {value.get('format')!r}, "
+                         f"expected {FORMAT!r} with the current grid and attention settings")
     if camera_frame is not None:validate_camera_frame(value['metadata'],camera_frame)
     expected = adapter_state_dict(unet)
     if set(expected) != set(value['state_dict']):
